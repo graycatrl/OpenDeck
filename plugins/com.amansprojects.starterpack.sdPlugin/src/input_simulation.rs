@@ -2,6 +2,8 @@ use std::sync::LazyLock;
 
 use openaction::*;
 
+#[cfg(target_os = "linux")]
+use enigo::InputError;
 use enigo::{
 	Enigo, Settings,
 	agent::{Agent, Token},
@@ -10,7 +12,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value::Null, json};
 use tokio::sync::Mutex;
 
-static ENIGO: LazyLock<Mutex<Option<Enigo>>> = LazyLock::new(|| Mutex::new(Option::None));
+#[derive(Default)]
+struct InputConnection {
+	enigo: Option<Enigo>,
+	#[cfg(target_os = "linux")]
+	restoring_portal: bool,
+}
+
+static INPUT: LazyLock<Mutex<InputConnection>> =
+	LazyLock::new(|| Mutex::new(InputConnection::default()));
 
 async fn execute_input(value: Option<String>) -> Result<(), anyhow::Error> {
 	let Some(value) = value else {
@@ -20,44 +30,84 @@ async fn execute_input(value: Option<String>) -> Result<(), anyhow::Error> {
 		return Ok(());
 	}
 
-	let mut enigo_guard = ENIGO.lock().await;
-	#[cfg(target_os = "linux")]
-	let runtime_handle = tokio::runtime::Handle::current();
-	std::thread::spawn(move || -> Result<(), anyhow::Error> {
-		if enigo_guard.is_none() {
-			#[cfg(target_os = "linux")]
-			{
+	let tokens: Vec<Token> = ron::from_str(&value)?;
+	let mut guard = INPUT.lock().await;
+	if guard.enigo.is_none() {
+		#[cfg(target_os = "linux")]
+		let settings = Settings {
+			restore_token: crate::current_settings()
+				.read()
+				.unwrap()
+				.enigo_restore_token
+				.clone(),
+			..Default::default()
+		};
+		#[cfg(not(target_os = "linux"))]
+		let settings = Settings::default();
+
+		// Keep the portal's cached D-Bus connection on the plugin's Tokio runtime.
+		let enigo = tokio::task::spawn_blocking(move || Enigo::new(&settings)).await??;
+		#[cfg(target_os = "linux")]
+		if let Some(token) = enigo.restore_token() {
+			guard.restoring_portal = false;
+			let settings = {
 				let mut settings = crate::current_settings().write().unwrap();
-
-				let enigo = Enigo::new(&Settings {
-					restore_token: settings.enigo_restore_token.clone(),
-					..Default::default()
-				})?;
-
-				if let Some(token) = enigo.restore_token() {
-					settings.enigo_restore_token = Some(token);
-					runtime_handle.spawn(set_global_settings(settings.clone()));
-				}
-
-				enigo_guard.replace(enigo);
-			}
-
-			#[cfg(not(target_os = "linux"))]
-			{
-				enigo_guard.replace(Enigo::new(&Settings::default())?);
+				settings.enigo_restore_token = Some(token);
+				settings.clone()
+			};
+			// Send tokens in connection order before releasing the input guard.
+			if let Err(error) = set_global_settings(settings).await {
+				log::warn!("Failed to send input simulation restore token: {error}");
 			}
 		}
-		let enigo = enigo_guard.as_mut().unwrap();
-		let tokens: Vec<Token> = ron::from_str(&value)?;
+		guard.enigo = Some(enigo);
+	}
+
+	tokio::task::spawn_blocking(move || -> Result<(), anyhow::Error> {
+		let connection = &mut *guard;
+		let enigo = connection.enigo.as_mut().unwrap();
 		for token in tokens {
-			enigo.execute(&token).unwrap();
+			if let Err(error) = enigo.execute(&token) {
+				#[cfg(target_os = "linux")]
+				if is_libei_connection_error(&error) {
+					connection.restoring_portal |= enigo.restore_token().is_some();
+					// The sequence may have partially executed. Reconnect on the next action.
+					connection.enigo.take();
+				} else if should_retry_portal(connection.restoring_portal, &error) {
+					// Keep a working fallback while it still has keys pressed.
+					let (keys, keycodes) = enigo.held();
+					if keys.is_empty() && keycodes.is_empty() {
+						connection.enigo.take();
+					}
+				}
+				return Err(error.into());
+			}
 		}
 		Ok(())
 	})
-	.join()
-	.unwrap_or(Ok(()))?;
+	.await?
+}
 
-	Ok(())
+// Enigo reports these libei transport failures through its generic Simulate variant.
+#[cfg(target_os = "linux")]
+fn is_libei_connection_error(error: &InputError) -> bool {
+	matches!(
+		error,
+		InputError::Simulate(
+			"Failed to flush libei context"
+				| "Failed to update libei context"
+				| "cannot simulate input: the EIS implementation disconnected the client"
+		)
+	)
+}
+
+#[cfg(target_os = "linux")]
+fn should_retry_portal(restoring_portal: bool, error: &InputError) -> bool {
+	restoring_portal
+		&& matches!(
+			error,
+			InputError::Simulate("No protocol to simulate the input")
+		)
 }
 
 #[derive(Serialize, Deserialize, Default, Clone)]
@@ -148,5 +198,36 @@ impl Action for InputSimulationAction {
 			}
 		}
 		Ok(())
+	}
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod tests {
+	use super::*;
+
+	#[test]
+	fn only_libei_transport_failures_reset_the_connection() {
+		for message in [
+			"Failed to flush libei context",
+			"Failed to update libei context",
+			"cannot simulate input: the EIS implementation disconnected the client",
+		] {
+			assert!(is_libei_connection_error(&InputError::Simulate(message)));
+		}
+
+		assert!(!is_libei_connection_error(&InputError::Simulate(
+			"No protocol to simulate the input",
+		)));
+	}
+
+	#[test]
+	fn missing_backend_retries_only_during_portal_recovery() {
+		let unsupported = InputError::Simulate("No protocol to simulate the input");
+		assert!(!should_retry_portal(false, &unsupported));
+		assert!(should_retry_portal(true, &unsupported));
+		assert!(!should_retry_portal(
+			true,
+			&InputError::InvalidInput("bad key")
+		));
 	}
 }
